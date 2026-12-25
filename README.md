@@ -129,6 +129,57 @@ Rules of thumb:
 4. **A blocked script is not a downgrade.** Some relay WAFs reject script
    user-agents; the tool sends a browser UA for this reason.
 
+## Claude lines: `sigparse.py` — signature forensics
+
+OpenAI-style density tests don't apply to Anthropic lines. Claude has a
+different, stronger artefact: every extended-thinking block carries a
+`thinking.signature` — a base64, nested-Protobuf **AEAD envelope** minted
+by Anthropic's servers. The thinking content inside is encrypted and
+unreadable, but the AEAD *additional authenticated data* (AAD) header is
+authenticated, **not encrypted**, and can be parsed with zero dependencies:
+
+```bash
+# a saved Anthropic response JSON, or one raw signature string
+python3 sigparse.py --file response.json
+
+# sample a live Anthropic-compatible endpoint
+python3 sigparse.py --fetch --base-url https://relay.example \
+    --key-file key.txt --model claude-opus-5 --samples 6
+```
+
+What the AAD leaks depends on the envelope's key generation:
+
+| Generation | AAD contents | What you learn |
+|---|---|---|
+| Legacy slot | model name + upstream **organisation UUID** in plaintext | the *real* model behind the relay's label, and a stable pool fingerprint |
+| Current slot | 16-byte header: internal model enum id + `"thinking"` only | no name/UUID — map enum ids with `--enum-map`, built from known-genuine samples |
+
+**Static parsing is a screen, not a proof.** Format-perfect forged
+signatures have been observed in the wild — synthesised envelopes that
+follow the requested model name and pass every static check. Two active
+checks close that hole:
+
+1. **Stability (`--samples N`)** — a genuine line is minted by one
+   upstream organisation, so the org UUID is identical on every call.
+   A forger minting a fresh `uuid4()` per response exposes itself.
+2. **Round-trip tampering (`--tamper-test`)** — the decisive test. The
+   tool mints a real thinking block, then replays it with a one-character
+   flip, non-base64 garbage, and a truncated signature. A genuine
+   upstream rejects every mutation (4xx). A gateway that silently strips
+   history thinking blocks, or a fake backend that never verifies,
+   accepts them all with 200 — proving the signature carries no
+   cryptographic guarantee *through that relay*.
+
+```bash
+python3 sigparse.py --tamper-test --base-url https://relay.example \
+    --key-file key.txt --model claude-opus-5
+```
+
+Privacy: org UUIDs identify real upstream accounts. Output redacts them
+by default and prints only a short SHA-256 fingerprint — enough to tell
+same-pool from different-pool. `--show-uuid` is for local use only;
+never publish a raw UUID.
+
 ## Scope & limitations
 
 - Requires an OpenAI-compatible endpoint that reports `reasoning_tokens`.
@@ -145,6 +196,7 @@ Rules of thumb:
 - Private / rotating problem sets (bring-your-own question bank)
 - JSON report output for CI-style gating
 - Density profiles for additional model families
+- A shared, sample-verified enum-id → model dictionary for current-slot Claude signatures
 
 ## Contributing
 

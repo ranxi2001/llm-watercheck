@@ -112,6 +112,38 @@ python3 watercheck.py --base-url https://your-relay.example/v1 \
 3. **速度是旁证**：快 + 推理贴地板同时出现基本实锤，只有快不算；
 4. **被拦 ≠ 降智**：有些中转的 WAF 会拦脚本 UA，脚本已自带浏览器 UA，被拦是拦截问题、不要混淆。
 
+## Claude 线：`sigparse.py` 签名取证
+
+推理密度测法不适用于 Anthropic 线，但 Claude 有另一个更强的取证物：每个扩展思考块都带一个 `thinking.signature`——由 Anthropic 服务器签发的 Base64 嵌套 Protobuf **AEAD 信封**。里面的思考内容是密文、读不了，但 AEAD 的附加认证数据（AAD）头**只认证、不加密**，零依赖即可解析：
+
+```bash
+# 存好的 Anthropic 响应 JSON，或一串原始签名
+python3 sigparse.py --file response.json
+
+# 在线采样一个 Anthropic 兼容端点
+python3 sigparse.py --fetch --base-url https://relay.example \
+    --key-file key.txt --model claude-opus-5 --samples 6
+```
+
+AAD 泄露什么，取决于信封的密钥代际：
+
+| 代际 | AAD 内容 | 能读出什么 |
+|---|---|---|
+| 旧槽位 | 明文写着真实模型名 + 上游**组织 UUID** | 中转标签背后的真模型、稳定的号池指纹 |
+| 新槽位 | 16 字节头：只剩内部模型枚举 ID + `"thinking"` | 无名无 UUID——枚举字典靠 `--enum-map` 用已知真线采样自建 |
+
+**静态解析只是筛查，不是证明。** 野外已经出现格式级完美的伪造签名：信封是程序合成的、模型名跟着请求走、静态检查全过。堵这个洞要靠两个主动检查：
+
+1. **稳定性（`--samples N`）**——真线由同一个上游组织签发，组织 UUID 每次调用都相同；伪造者每发用 `uuid4()` 现编一个，自己就露了。
+2. **回传篡改测试（`--tamper-test`）**——决定性测试。工具先取一段真 thinking 块，再分别用「改一个字符」「非 Base64 乱码」「截断一半」的签名回传续接：真上游全部 4xx 拒绝；凡是无条件剥离历史 thinking 块的网关、或根本不验签的假后端，会全部 200 放行——这就证明签名*经这条链路*没有任何密码学保证。
+
+```bash
+python3 sigparse.py --tamper-test --base-url https://relay.example \
+    --key-file key.txt --model claude-opus-5
+```
+
+隐私：组织 UUID 能定位真实上游账号，输出默认脱敏、只给一段 SHA-256 短指纹（足够判断同池/异池）。`--show-uuid` 仅限本地使用，真实 UUID 绝不要写进任何公开报告。
+
 ## 适用范围与局限
 
 - 需要接口回传 `reasoning_tokens`。不回传的渠道测不了密度，只能退回看答对率与耗时，证据强度弱；
@@ -123,6 +155,7 @@ python3 watercheck.py --base-url https://your-relay.example/v1 \
 - 自备 / 轮换题库支持
 - JSON 报告输出（可接 CI 门禁）
 - 更多模型家族的密度基线
+- 新槽位 Claude 签名的「枚举 ID → 模型」共享字典（须真线采样验证）
 
 ## 参与贡献
 
