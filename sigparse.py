@@ -219,6 +219,18 @@ def parse_aad(aad_bytes, show_uuid=False, enum_map=None):
         if enum_map and str(enum_id) in enum_map:
             info["model_enum_mapped"] = enum_map[str(enum_id)]
 
+    # Some AAD generations carry a plaintext Unix timestamp (observed in
+    # the wild in a 347-byte AAD format: a varint field ticking in step
+    # with wall-clock sampling time). Flag any varint that looks like one
+    # instead of assuming no time ever leaks.
+    for no, wire, value in fields:
+        if wire == 0 and 1577836800 <= value <= 2051222400:
+            import datetime
+            info.setdefault("possible_timestamps", []).append({
+                "field": no, "unix": value,
+                "utc": datetime.datetime.fromtimestamp(
+                    value, datetime.timezone.utc).isoformat()})
+
     for no, wire, value in fields:
         if wire != 2:
             continue
@@ -337,10 +349,12 @@ def parse_signature(sig, show_uuid=False, enum_map=None, expect_model=None):
 # follows the requested model — precisely so static parsers pass them. Two
 # checks such a forger cannot easily pass:
 #
-# 1. Stability: a real line is minted by ONE upstream organisation, so the
-#    org UUID (and the per-model enum id) is identical across calls. A
-#    forger calling uuid4() per response produces a fresh org UUID every
-#    time.
+# 1. Stability: a single-account line is minted by ONE upstream
+#    organisation, so its org UUID is identical across calls, while a
+#    forger calling uuid4() per response produces a fresh one every time.
+#    Pooled genuine lines (CC-Max-style pools) legitimately rotate across
+#    several organisations, so differing UUIDs alone convict nobody —
+#    they are a prompt to run check 2, which is decisive either way.
 # 2. Round-trip tampering: return the thinking block in the next turn with
 #    its signature mutated (one flipped character, or outright non-base64
 #    garbage). A genuine Anthropic upstream rejects it (4xx). A gateway
@@ -368,9 +382,10 @@ def analyze_group(parsed_list, show_uuid=False):
     report["distinct_org_fingerprints"] = len(uuids)
     if len(uuids) > 1:
         report["flags"].append(
-            "ORG UUID UNSTABLE: each signature names a different upstream "
-            "organisation — a genuine line is minted by one organisation; "
-            "per-call random UUIDs are a known forgery pattern")
+            "ORG UUIDS DIFFER across samples: either a pooled genuine "
+            "line rotating across several upstream organisations (normal "
+            "for CC-Max-style pools) or a forger minting a random UUID "
+            "per call — the tamper test, not this flag, decides which")
     elif len(uuids) == 1:
         report["flags"].append(
             "org fingerprint stable across samples (consistent with one "
@@ -449,22 +464,34 @@ def extract_signatures(obj, path="$"):
     return found
 
 
+def thinking_payload(model, prompt, max_tokens, mode):
+    """Request body for one thinking sample. Two API generations exist:
+    `enabled` + budget_tokens (older models) and `adaptive` +
+    output_config.effort (newer models reject `enabled` with a 400 that
+    names the adaptive form — callers use that as the switch signal)."""
+    payload = {"model": model, "max_tokens": max_tokens,
+               "messages": [{"role": "user", "content": prompt}]}
+    if mode == "adaptive":
+        payload["thinking"] = {"type": "adaptive"}
+        payload["output_config"] = {"effort": "medium"}
+    else:
+        # Anthropic requires budget_tokens >= 1024 and < max_tokens.
+        payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
+    return payload
+
+
 def fetch_signature(base_url, key, model, prompt, max_tokens):
-    base = base_url.rstrip("/")
-    url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
-    body = json.dumps({
-        "model": model, "max_tokens": max_tokens,
-        "thinking": {"type": "enabled", "budget_tokens": 512},
-        "messages": [{"role": "user", "content": prompt}],
-    }).encode()
-    req = urllib.request.Request(
-        url, data=body,
-        headers={"x-api-key": key, "Authorization": "Bearer " + key,
-                 "anthropic-version": "2023-06-01",
-                 "Content-Type": "application/json",
-                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.loads(r.read())
+    status, doc = post_messages(
+        base_url, key, thinking_payload(model, prompt, max_tokens, "enabled"))
+    if status == 400 and isinstance(doc, dict) \
+            and "adaptive" in json.dumps(doc):
+        status, doc = post_messages(
+            base_url, key,
+            thinking_payload(model, prompt, max_tokens, "adaptive"))
+    if status is None or not (200 <= status < 300):
+        raise RuntimeError(f"sampling failed: HTTP {status}: "
+                           f"{json.dumps(doc)[:300]}")
+    return doc
 
 
 def messages_url(base_url):
@@ -497,10 +524,14 @@ def post_messages(base_url, key, payload):
 def run_tamper_test(base_url, key, model, prompt, max_tokens):
     """Two-turn round-trip: mint a thinking block, then hand it back with
     mutated signatures and record which mutations the upstream rejects."""
-    status, doc = post_messages(base_url, key, {
-        "model": model, "max_tokens": max_tokens,
-        "thinking": {"type": "enabled", "budget_tokens": 512},
-        "messages": [{"role": "user", "content": prompt}]})
+    mode = "enabled"
+    status, doc = post_messages(
+        base_url, key, thinking_payload(model, prompt, max_tokens, mode))
+    if status == 400 and isinstance(doc, dict) \
+            and "adaptive" in json.dumps(doc):
+        mode = "adaptive"
+        status, doc = post_messages(
+            base_url, key, thinking_payload(model, prompt, max_tokens, mode))
     if status is None or not (200 <= status < 300) or not isinstance(doc, dict):
         return {"error": f"sampling call failed (status {status})", "detail": doc}
     blocks = doc.get("content") or []
@@ -519,14 +550,15 @@ def run_tamper_test(base_url, key, model, prompt, max_tokens):
                 b = dict(b)
                 b["signature"] = mutated
             replay_blocks.append(b)
-        payload = {
-            "model": model, "max_tokens": 64,
-            "thinking": {"type": "enabled", "budget_tokens": 512},
-            "messages": [
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": replay_blocks},
-                {"role": "user", "content": "Reply with the single word: done"},
-            ]}
+        # max_tokens must exceed the thinking budget, or a genuine
+        # upstream 400s on parameter validation and every tamper case
+        # looks "rejected" for the wrong reason (false PASS).
+        payload = thinking_payload(model, prompt, 2048, mode)
+        payload["messages"] = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": replay_blocks},
+            {"role": "user", "content": "Reply with the single word: done"},
+        ]
         st, _ = post_messages(base_url, key, payload)
         results[case] = st
     return {"status_by_case": results, "verdict": judge_tamper(results)}
@@ -599,7 +631,7 @@ def main():
     ap.add_argument("--prompt", default="Think step by step: what is 17 * 24? "
                                         "Answer with the number only.",
                     help="prompt for --fetch sampling")
-    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--enum-map", help="JSON file mapping AAD model enum ids "
                                        "to model names, e.g. {\"36\": \"claude-...\"}")
     ap.add_argument("--show-uuid", action="store_true",

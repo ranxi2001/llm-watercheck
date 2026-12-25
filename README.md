@@ -159,9 +159,12 @@ signatures have been observed in the wild — synthesised envelopes that
 follow the requested model name and pass every static check. Two active
 checks close that hole:
 
-1. **Stability (`--samples N`)** — a genuine line is minted by one
-   upstream organisation, so the org UUID is identical on every call.
-   A forger minting a fresh `uuid4()` per response exposes itself.
+1. **Stability (`--samples N`)** — a single-account line is minted by
+   one upstream organisation, so the org UUID is identical on every
+   call, and a forger minting a fresh `uuid4()` per response exposes
+   itself. Pooled genuine lines rotate across several organisations
+   by design, so differing UUIDs are a prompt to run check 2, not a
+   verdict.
 2. **Round-trip tampering (`--tamper-test`)** — the decisive test. The
    tool mints a real thinking block, then replays it with a one-character
    flip, non-base64 garbage, and a truncated signature. A genuine
@@ -174,6 +177,16 @@ checks close that hole:
 python3 sigparse.py --tamper-test --base-url https://relay.example \
     --key-file key.txt --model claude-opus-5
 ```
+
+Field calibration (2026-12-25, two anonymized commercial CC-Max lines,
+sampled through a relay gateway): both passed the tamper test (control
+200, all mutations 400). Their AAD formats differed completely — one
+135-byte with enum id 16 and a different org per call (pool rotation),
+one 347-byte with enum id 36, a single stable org, extra nested fields
+and a **plaintext Unix timestamp ticking with wall-clock time**. Lesson:
+AAD layouts vary by generation and line; enum ids are *not* portable
+across formats, and "no timestamp ever leaks" does not hold for every
+format. Parse generically, calibrate per line.
 
 Privacy: org UUIDs identify real upstream accounts. Output redacts them
 by default and prints only a short SHA-256 fingerprint — enough to tell

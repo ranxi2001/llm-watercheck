@@ -152,7 +152,7 @@ class GroupAndTamperTest(unittest.TestCase):
                   for s, u in enumerate(uuids)]
         report = sigparse.analyze_group(parsed)
         self.assertEqual(report["distinct_org_fingerprints"], 3)
-        self.assertTrue(any("UNSTABLE" in f for f in report["flags"]))
+        self.assertTrue(any("DIFFER" in f for f in report["flags"]))
 
     def test_mutate_flip_changes_one_char(self):
         sig = legacy_sig(UUID)
