@@ -193,6 +193,61 @@ by default and prints only a short SHA-256 fingerprint — enough to tell
 same-pool from different-pool. `--show-uuid` is for local use only;
 never publish a raw UUID.
 
+## Input billing: `tokencheck.py` — prompt-token inflation
+
+Density and signatures police the *output* side. The input side has its
+own fraud: you are billed for the `prompt_tokens` the relay **reports**,
+not the ones you sent — and that number can be padded. Field reports
+that led to this tool: the identical request, zero cache, answering a
+bare "OK", reporting 300 input tokens once, 633 usually, 1564 at its
+worst. Chasing that ticket separated the padding into three shapes:
+
+- **Fixed injection** — a constant offset on every request: one line
+  reported 578 where a clean line reported ~188 for the same text
+  (+~390, a stuffed template); another added ~+3.5k.
+- **Proportional scaling** — one speed-marketed line, identical across
+  all four of its access paths: a passage whose true count is 1,967 was reported as
+  4,763 (~x2.42); Chinese text scaled ~x1.95; halving the text halved
+  the report. Every other line in the same batch reported exactly 1,967.
+- **Unstable reporting** — the same request, a different number each
+  time. The counter itself is the fraud.
+
+`tokencheck.py` sends probe texts whose true counts are known (short /
+medium / long x English / Chinese, `max_tokens=1`), repeats each one,
+and least-squares fits
+
+```
+reported ≈ a x true + b
+```
+
+| Fit | Verdict |
+|---|---|
+| a ~ 1, b ~ 0 | clean (b absorbs ordinary chat-template overhead) |
+| a ~ 1, b >> 0 | fixed injection of about +b per request |
+| a >> 1 | proportional scaling of about x a (b printed too — they coexist) |
+| same probe, varying counts | unstable reporting — verdict on its own |
+
+```bash
+python3 tokencheck.py --base-url https://relay.example/v1 \
+    --key-file key1.txt [--key-file key2.txt] [--model gpt-6.3-astra]
+
+python3 tokencheck.py --self-test   # synthetic scenarios, no network
+```
+
+Supporting checks: a difference slope (delta-reported / delta-true
+between neighbouring probes) that ignores any fixed offset, and — with
+two key files — a relative fit of one line against the other. True
+counts are bundled cl100k_base values; with `tiktoken` installed they
+are recomputed live and `--encoding o200k_base` covers newer models
+(Chinese counts move a lot between encodings, English barely).
+
+The fitting idea came from the field, not from us: a user regressed
+reported tokens against text length on their own production traffic and
+got `reported ≈ 2.843 x true + 67` — intercept 67 the fixed part, slope
+2.843 the proportional part. That does not contradict the controlled
+x2.42 above: the slope depends on what the text is made of. This tool
+turns their method into a controlled battery anyone can run.
+
 ## Scope & limitations
 
 - Requires an OpenAI-compatible endpoint that reports `reasoning_tokens`.
