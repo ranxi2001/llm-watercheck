@@ -20,6 +20,10 @@
  *   never stored, logged, or included in any response or report.
  * - The checker only ever sends the fixed probe requests defined in
  *   probes.js. There is no passthrough of user-supplied requests.
+ * - Three wire protocols ("platforms") carry the same probes: OpenAI
+ *   compatible, Anthropic native, Gemini native. The probes and the
+ *   verdict discipline are identical; only endpoints, auth headers and
+ *   usage-field locations differ.
  */
 
 import {
@@ -141,6 +145,29 @@ export function validateKeyAndModel(apiKey, model) {
   return { ok: true };
 }
 
+export const PLATFORMS = ["openai", "anthropic", "gemini"];
+
+/** Platform selection; absent means the original OpenAI-compatible path. */
+export function validatePlatform(platform) {
+  if (platform === undefined || platform === null || platform === "") return { ok: true, platform: "openai" };
+  if (PLATFORMS.includes(platform)) return { ok: true, platform };
+  return { ok: false, error: "未知 platform（只支持 openai / anthropic / gemini）" };
+}
+
+/**
+ * Gemini model names are interpolated into the request path
+ * (/v1beta/models/{model}:generateContent), so they get a strict
+ * charset: letters, digits, dot, dash, underscore — no slashes, no
+ * "..", no URL metacharacters (path-injection guard).
+ */
+export function validateGeminiModel(model) {
+  const m = typeof model === "string" ? model.trim() : "";
+  if (!m || m.length > 128) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(m)) return false;
+  if (m.includes("..")) return false;
+  return true;
+}
+
 // ---------------------------------------------------------------------
 // HTTP helper: fixed probes only, budgeted, timed, no redirects
 // ---------------------------------------------------------------------
@@ -200,6 +227,109 @@ async function chatCall(http, base, apiKey, model, body) {
 }
 
 // ---------------------------------------------------------------------
+// Platform adapters: same probes, three wire protocols
+//   openai    POST {base}/chat/completions, Authorization: Bearer,
+//             usage.prompt_tokens / completion_tokens_details.reasoning_tokens
+//   anthropic POST {base}/v1/messages, x-api-key + anthropic-version,
+//             usage.input_tokens / output_tokens_details.thinking_tokens,
+//             official counts via POST {base}/v1/messages/count_tokens
+//   gemini    POST {base}/v1beta/models/{model}:generateContent,
+//             x-goog-api-key, usageMetadata.promptTokenCount /
+//             thoughtsTokenCount, official counts via :countTokens
+// ---------------------------------------------------------------------
+
+async function postJson(http, url, { headers = {}, body, timeoutMs = 30000 } = {}) {
+  try {
+    const r = await http.request(url, { headers, body, timeoutMs });
+    if (r.status >= 300 && r.status < 400) return { ok: false, error: `上游重定向 HTTP ${r.status}，已拒绝跟随` };
+    if (r.status < 200 || r.status >= 300) {
+      const msg = r.json?.error?.message || r.text.slice(0, 160) || `HTTP ${r.status}`;
+      return { ok: false, error: `HTTP ${r.status}: ${String(msg).slice(0, 160)}` };
+    }
+    return { ok: true, doc: r.json };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 160) };
+  }
+}
+
+function anthHeaders(apiKey, native) {
+  const h = { "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
+  if (!native) h.Authorization = "Bearer " + apiKey; // OpenAI-compat relays that pass /v1/messages through
+  return h;
+}
+
+function geminiUrl(base, model, action) {
+  const b = base.replace(/\/$/, "");
+  const root = b.endsWith("/v1beta") ? b : b + "/v1beta";
+  return `${root}/models/${encodeURIComponent(model)}:${action}`;
+}
+
+async function geminiCall(http, base, apiKey, model, action, body, timeoutMs = 30000) {
+  return postJson(http, geminiUrl(base, model, action), {
+    headers: { "x-goog-api-key": apiKey }, body, timeoutMs,
+  });
+}
+
+/** One minimal generation call; returns the reported input-token count. */
+async function probeInputTokens(http, platform, base, apiKey, model, text) {
+  if (platform === "anthropic") {
+    const r = await postJson(http, messagesUrl(base), {
+      headers: anthHeaders(apiKey, true),
+      body: { model, max_tokens: 1, messages: [{ role: "user", content: text }] },
+    });
+    if (!r.ok) return { error: r.error };
+    const v = r.doc?.usage?.input_tokens;
+    return { value: typeof v === "number" ? v : null };
+  }
+  if (platform === "gemini") {
+    const r = await geminiCall(http, base, apiKey, model, "generateContent", {
+      contents: [{ role: "user", parts: [{ text }] }],
+      generationConfig: { maxOutputTokens: 1 },
+    });
+    if (!r.ok) return { error: r.error };
+    const v = r.doc?.usageMetadata?.promptTokenCount;
+    return { value: typeof v === "number" ? v : null };
+  }
+  const r = await chatCall(http, base, apiKey, model, {
+    messages: [{ role: "user", content: text }],
+    max_tokens: 1,
+  });
+  if (!r.ok) return { error: r.error };
+  const v = r.doc?.usage?.prompt_tokens;
+  return { value: typeof v === "number" ? v : null };
+}
+
+/**
+ * The platform's own token-count endpoint (Anthropic count_tokens /
+ * Gemini countTokens): ground truth issued by the platform itself.
+ * Returns null when the endpoint does not offer it (most relays don't
+ * implement it) — callers then fall back to shape-based judging, which
+ * never hard-judges an absolute ratio against a foreign tokenizer.
+ */
+async function officialCount(http, platform, base, apiKey, model, text) {
+  try {
+    if (platform === "anthropic") {
+      const r = await postJson(http, messagesUrl(base) + "/count_tokens", {
+        headers: anthHeaders(apiKey, true),
+        body: { model, messages: [{ role: "user", content: text }] },
+      });
+      if (!r.ok) return null;
+      const v = r.doc?.input_tokens;
+      return typeof v === "number" ? v : null;
+    }
+    if (platform === "gemini") {
+      const r = await geminiCall(http, base, apiKey, model, "countTokens", {
+        contents: [{ role: "user", parts: [{ text }] }],
+      });
+      if (!r.ok) return null;
+      const v = r.doc?.totalTokens;
+      return typeof v === "number" ? v : null;
+    }
+  } catch { return null; }
+  return null;
+}
+
+// ---------------------------------------------------------------------
 // Small math helpers (ports of tokencheck.py)
 // ---------------------------------------------------------------------
 
@@ -224,7 +354,7 @@ export function median(xs) {
 // Module 1: prompt-token inflation (port of tokencheck.py)
 // ---------------------------------------------------------------------
 
-export async function runInflation({ baseUrl, apiKey, model }) {
+export async function runInflation({ baseUrl, apiKey, model, platform = "openai" }) {
   const budget = { count: 0 };
   const http = makeHttp(budget);
   const jobs = [];
@@ -232,14 +362,24 @@ export async function runInflation({ baseUrl, apiKey, model }) {
     for (let s = 0; s < INFLATION_SHOTS_PER_PROBE; s++) jobs.push(p);
   }
   const results = await pool(jobs, 3, async (p) => {
-    const r = await chatCall(http, baseUrl, apiKey, model, {
-      messages: [{ role: "user", content: inflationProbeText(p) }],
-      max_tokens: 1,
-    });
-    if (!r.ok) return { id: p.id, error: r.error };
-    const v = r.doc?.usage?.prompt_tokens;
-    return { id: p.id, value: typeof v === "number" ? v : null };
+    const r = await probeInputTokens(http, platform, baseUrl, apiKey, model, inflationProbeText(p));
+    return r.error ? { id: p.id, error: r.error } : { id: p.id, value: r.value };
   });
+
+  // Ground truth. OpenAI path: cl100k_base counts baked into probes.js.
+  // Anthropic / Gemini: ask the platform's own count endpoint first;
+  // only when it is unavailable do we fall back to shape-based judging
+  // (a foreign tokenizer makes absolute ratios meaningless, but the
+  // *shape* — ratio growth with length, and the fit intercept in
+  // reported tokens — is tokenizer-independent).
+  let refMode = "cl100k";
+  const official = {};
+  if (platform !== "openai") {
+    const counts = await pool(INFLATION_PROBES, 3, async (p) =>
+      officialCount(http, platform, baseUrl, apiKey, model, inflationProbeText(p)));
+    INFLATION_PROBES.forEach((p, i) => { if (typeof counts[i] === "number") official[p.id] = counts[i]; });
+    refMode = Object.keys(official).length >= 4 ? "official" : "shape";
+  }
 
   const rows = INFLATION_PROBES.map((p) => {
     const shots = results.filter((r) => r.id === p.id);
@@ -247,7 +387,11 @@ export async function runInflation({ baseUrl, apiKey, model }) {
     const errors = shots.filter((r) => r.error).map((r) => r.error);
     const good = reports.filter((v) => v !== null);
     return {
-      id: p.id, lang: p.lang, ref: INFLATION_REF_CL100K[p.id], reports,
+      id: p.id, lang: p.lang,
+      ref: refMode === "official" ? official[p.id] : INFLATION_REF_CL100K[p.id],
+      ref_cl100k: INFLATION_REF_CL100K[p.id],
+      ...(official[p.id] !== undefined ? { ref_official: official[p.id] } : {}),
+      reports,
       mean: good.length ? good.reduce((s, x) => s + x, 0) / good.length : null,
       spread: good.length ? Math.max(...good) - Math.min(...good) : null,
       ...(errors.length ? { error: errors[0] } : {}),
@@ -273,7 +417,83 @@ export async function runInflation({ baseUrl, apiKey, model }) {
     points: pts.length,
   };
 
-  let level, verdict, summary;
+  // Shape diagnostics vs the cl100k reference (tokenizer-independent).
+  // Everything here is computed PER LANGUAGE, never pooled: a foreign
+  // tokenizer has a different (but per-language roughly constant) ratio
+  // to cl100k per language, and pooling two languages into one fit
+  // manufactures a phantom intercept out of that difference. Within one
+  // language, an honest line shows a constant ratio that can only
+  // shrink as fixed overhead amortizes — so per-language ratio growth
+  // with length, and per-language fit intercepts (in reported tokens),
+  // are the tokenizer-independent signals. Hard verdicts require the
+  // signal in BOTH languages (the conservative min).
+  const ratioRows = rows.filter((r) => r.mean !== null)
+    .map((r) => ({ lang: r.lang, ref: r.ref_cl100k, mean: r.mean, ratio: r.mean / r.ref_cl100k }))
+    .sort((x, y) => x.ref - y.ref);
+  const langGrowth = {};
+  for (const lang of ["en", "zh"]) {
+    const lr = ratioRows.filter((r) => r.lang === lang);
+    if (lr.length >= 2 && lr[0].ratio) langGrowth[lang] = lr[lr.length - 1].ratio / lr[0].ratio;
+  }
+  const growthVals = Object.values(langGrowth);
+  const growth = growthVals.length ? Math.min(...growthVals) : null;
+  const langIntercepts = [perLang.en[1], perLang.zh[1]].filter((v) => v !== null && v !== undefined);
+  const shapeB = langIntercepts.length ? Math.min(...langIntercepts) : null;
+
+  const metrics = {
+    slope: a !== null ? +a.toFixed(3) : null,
+    intercept: b !== null ? +b.toFixed(0) : null,
+    diff_slope: fit.diff_slope !== null ? +fit.diff_slope.toFixed(3) : null,
+    slope_en: perLang.en[0] !== null ? +perLang.en[0].toFixed(3) : null,
+    slope_zh: perLang.zh[0] !== null ? +perLang.zh[0].toFixed(3) : null,
+    unstable_probes: unstable,
+    ref_mode: refMode,
+    ...(refMode === "shape" ? {
+      // Pooled slope/intercept are meaningless across two tokenizers'
+      // per-language ratios; report the per-language conservative ones.
+      slope: null,
+      diff_slope: null,
+      slope_en: null,
+      slope_zh: null,
+      intercept: shapeB !== null ? +shapeB.toFixed(0) : null,
+      ratio_en: perLang.en[0] !== null ? +perLang.en[0].toFixed(3) : null,
+      ratio_zh: perLang.zh[0] !== null ? +perLang.zh[0].toFixed(3) : null,
+      rep_growth: growth !== null ? +growth.toFixed(3) : null,
+      growth_en: langGrowth.en !== undefined ? +langGrowth.en.toFixed(3) : null,
+      growth_zh: langGrowth.zh !== undefined ? +langGrowth.zh.toFixed(3) : null,
+    } : {}),
+  };
+
+  let level, verdict, summary, evidence, note;
+  if (refMode === "shape") {
+    evidence = "决定性证据：比值随正文长度的形态（与分词器无关）+ 拟合截距；绝对值只作参考";
+    note = "本端点不提供官方计数接口，无法拿到平台自己的真实计数：判定只用与分词器无关的形态——比值是否随正文变长而长大、截距是否为上报 token 的绝对多报。恒定比值偏离 cl100k 只报疑似，不下实锤。";
+    if (pts.length < 4) {
+      level = "na"; verdict = "数据不足";
+      summary = "成功返回的探针太少（端点报错、模型不存在或未回传 usage），无法判读。先确认 base_url / model / key 可用。";
+    } else if (unstable.length * 2 >= pts.length) {
+      level = "proven_bad"; verdict = "报数不稳定（实测）";
+      summary = `同一正文重复请求报数不一致（${unstable.join(", ")}），计数本身不可信，形态判读已无意义。`;
+    } else if (growth !== null && growth > 1.15) {
+      level = "proven_bad"; verdict = "比例放大（形态实锤）";
+      summary = `上报/参考比值随正文变长而长大（英文增长 ×${langGrowth.en !== undefined ? langGrowth.en.toFixed(2) : "—"}、中文 ×${langGrowth.zh !== undefined ? langGrowth.zh.toFixed(2) : "—"}，两种语言都在涨）。分词器差异只会带来恒定比值，解释不了随长度增长——这是按比例放大。` +
+        (shapeB !== null && shapeB > 64 ? `另有固定多报约 +${shapeB.toFixed(0)} token。` : "") +
+        (unstable.length ? `另有探针报数不稳定：${unstable.join(", ")}。` : "");
+    } else if (shapeB !== null && shapeB > 64) {
+      level = "proven_bad"; verdict = "固定注入（形态实锤）";
+      summary = `比值不随长度增长，但两种语言的拟合截距都在 +${shapeB.toFixed(0)} 以上——每请求固定多报这么多上报 token。分语言拟合的截距是上报侧的绝对数，不受分词器口径影响，是模板注入的形态。` +
+        (unstable.length ? `另有探针报数不稳定：${unstable.join(", ")}。` : "");
+    } else if ([perLang.en[0], perLang.zh[0]].every((s) => s === null || (s >= 0.7 && s <= 1.45))) {
+      level = "ok"; verdict = "口径内（形态正常）";
+      summary = `上报与 cl100k 参考的分语言比值（英文 ×${perLang.en[0] !== null ? perLang.en[0].toFixed(2) : "—"}、中文 ×${perLang.zh[0] !== null ? perLang.zh[0].toFixed(2) : "—"}）不随正文变长而漂移，在本平台分词器口径差异可解释的范围内，未见放大或注入形态。`;
+    } else {
+      level = "suspect"; verdict = "比值恒定偏移（疑似）";
+      summary = `上报与 cl100k 参考的分语言比值恒定（英文 ×${perLang.en[0] !== null ? perLang.en[0].toFixed(2) : "—"}、中文 ×${perLang.zh[0] !== null ? perLang.zh[0].toFixed(2) : "—"}），不随长度变化。恒定偏移既可能是本平台分词器口径、也可能是等比缩放——官方计数接口在本端点不可用，形态上分不开，网页版不下实锤。建议用平台官方计数或已知基线复核。`;
+    }
+    return { level, verdict, summary, evidence, metrics, rows, requests: budget.count, note };
+  }
+
+  evidence = "决定性证据：已知计数探针的最小二乘拟合（斜率/截距分离）";
   if (pts.length < 4) {
     level = "na"; verdict = "数据不足";
     summary = "成功返回的探针太少（端点报错、模型不存在或未回传 usage），无法拟合。先确认 base_url / model / key 可用。";
@@ -286,7 +506,7 @@ export async function runInflation({ baseUrl, apiKey, model }) {
       (unstable.length ? `另有探针报数不稳定：${unstable.join(", ")}。` : "");
   } else if (a !== null && a < SLOPE_LO) {
     level = "suspect"; verdict = "报数偏低（疑似口径异常）";
-    summary = `上报 ≈ 真实 × ${a.toFixed(2)}。少报同样是计数异常，多见于分词器口径不一致（本检测以 cl100k_base 计数），建议用 CLI 版 tokencheck.py 换编码复核后再下结论。`;
+    summary = `上报 ≈ 真实 × ${a.toFixed(2)}。少报同样是计数异常，多见于分词器口径不一致，建议换编码或换官方计数复核后再下结论。`;
   } else if (b !== null && b > INTERCEPT_OK) {
     level = "proven_bad"; verdict = "固定注入（拟合实锤）";
     summary = `斜率 ≈ 1，但每请求固定多报约 +${b.toFixed(0)} token，与正文长度无关——典型的模板注入。` +
@@ -298,19 +518,11 @@ export async function runInflation({ baseUrl, apiKey, model }) {
   }
 
   return {
-    level, verdict, summary,
-    evidence: "决定性证据：已知计数探针的最小二乘拟合（斜率/截距分离）",
-    metrics: {
-      slope: a !== null ? +a.toFixed(3) : null,
-      intercept: b !== null ? +b.toFixed(0) : null,
-      diff_slope: fit.diff_slope !== null ? +fit.diff_slope.toFixed(3) : null,
-      slope_en: perLang.en[0] !== null ? +perLang.en[0].toFixed(3) : null,
-      slope_zh: perLang.zh[0] !== null ? +perLang.zh[0].toFixed(3) : null,
-      unstable_probes: unstable,
-    },
-    rows,
+    level, verdict, summary, evidence, metrics, rows,
     requests: budget.count,
-    note: "真实计数为探针正文的 cl100k_base 计数；个别新模型分词器不同可能带来小幅系统偏差，拟合看的是斜率与截距的形态，不是个位数差。",
+    note: refMode === "official"
+      ? "真实计数来自平台官方计数接口（count_tokens / countTokens），与生成回包的上报数同源核对；拟合口径与 cl100k 路径一致。"
+      : "真实计数为探针正文的 cl100k_base 计数；个别新模型分词器不同可能带来小幅系统偏差，拟合看的是斜率与截距的形态，不是个位数差。",
   };
 }
 
@@ -341,10 +553,82 @@ export function gradeAnswer(answer, expect) {
   return false;
 }
 
-export async function runDensity({ baseUrl, apiKey, model }) {
+async function anthReasonCall(http, base, apiKey, model, prompt, effort) {
+  const budgetTokens = effort === "low" ? 1024 : 8192;
+  const url = messagesUrl(base);
+  let r = await postJson(http, url, {
+    headers: anthHeaders(apiKey, true), timeoutMs: 60000,
+    body: {
+      model, max_tokens: budgetTokens + 2048,
+      thinking: { type: "enabled", budget_tokens: budgetTokens },
+      messages: [{ role: "user", content: prompt }],
+    },
+  });
+  if (!r.ok && /adaptive/i.test(r.error)) {
+    // Newer models reject thinking.type=enabled and demand adaptive.
+    r = await postJson(http, url, {
+      headers: anthHeaders(apiKey, true), timeoutMs: 60000,
+      body: {
+        model, max_tokens: 16384,
+        thinking: { type: "adaptive" }, output_config: { effort },
+        messages: [{ role: "user", content: prompt }],
+      },
+    });
+  }
+  if (!r.ok) return { ok: false, error: r.error };
+  const u = r.doc?.usage || {};
+  const answer = (r.doc?.content || [])
+    .filter((blk) => blk && blk.type === "text")
+    .map((blk) => blk.text || "").join("");
+  return {
+    ok: true,
+    in: u.input_tokens ?? null,
+    reason: u.output_tokens_details?.thinking_tokens ?? null,
+    answer,
+  };
+}
+
+async function geminiReasonCall(http, base, apiKey, model, prompt, effort) {
+  // thinkingLevel is the Gemini 3 knob; thinkingBudget is the 2.5 one.
+  // Try the platform knobs in order, then a bare call (2.5 models think
+  // dynamically by default and still report thoughtsTokenCount).
+  const attempts = [
+    { thinkingConfig: { thinkingLevel: effort } },
+    { thinkingConfig: { thinkingBudget: effort === "low" ? 512 : 8192 } },
+    {},
+  ];
+  let lastErr = null;
+  for (const extra of attempts) {
+    const r = await geminiCall(http, base, apiKey, model, "generateContent", {
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: { maxOutputTokens: 8192, ...extra },
+    }, 60000);
+    if (!r.ok) { lastErr = r.error; continue; }
+    const u = r.doc?.usageMetadata || {};
+    const parts = r.doc?.candidates?.[0]?.content?.parts || [];
+    const answer = parts.filter((p) => p && !p.thought).map((p) => p.text || "").join("");
+    return {
+      ok: true,
+      in: u.promptTokenCount ?? null,
+      reason: u.thoughtsTokenCount ?? null,
+      answer,
+    };
+  }
+  return { ok: false, error: lastErr };
+}
+
+const REASON_FIELD_LABEL = {
+  openai: "usage.completion_tokens_details.reasoning_tokens",
+  anthropic: "usage.output_tokens_details.thinking_tokens",
+  gemini: "usageMetadata.thoughtsTokenCount",
+};
+
+export async function runDensity({ baseUrl, apiKey, model, platform = "openai" }) {
   const budget = { count: 0 };
   const http = makeHttp(budget);
   const call = async (prompt, effort) => {
+    if (platform === "anthropic") return anthReasonCall(http, baseUrl, apiKey, model, prompt, effort);
+    if (platform === "gemini") return geminiReasonCall(http, baseUrl, apiKey, model, prompt, effort);
     const r = await chatCall(http, baseUrl, apiKey, model, {
       messages: [{ role: "user", content: prompt }],
       reasoning_effort: effort,
@@ -382,16 +666,16 @@ export async function runDensity({ baseUrl, apiKey, model }) {
     summary = "所有探针请求都失败了（端点报错或模型不存在），先确认 base_url / model / key 可用。";
   } else if (reasonMedian === null) {
     level = "na"; verdict = "不适用";
-    summary = "端点未回传 reasoning_tokens（usage.completion_tokens_details 缺失），密度检测无从判起——这本身也值得留意：正规推理线都会回传这个字段。";
+    summary = `端点未回传推理 token 计数（${REASON_FIELD_LABEL[platform]} 缺失），密度检测无从判起——这本身也值得留意：正规推理线都会回传这个字段。`;
   } else if (reasonMedian >= 40) {
     level = "ok"; verdict = "密度健康（参考信号）";
     summary = `推理 token 中位数 ${reasonMedian}，随题波动，形态接近健康线（难题可达数百）。提醒：密度是参考信号，只能报健康/疑似，不能单独实锤任何一条线。`;
   } else if (reasonMedian <= 20) {
     level = "suspect"; verdict = "疑似降档（仅疑似）";
-    summary = `推理 token 中位数只有 ${reasonMedian}，贴在地板带（降档实测签名约 14，健康线约 60+）。这是疑似信号，不是实锤：请用 CLI 版 watercheck.py 跑全量电池（糖果 ×8 + 难题 ×10）复核。`;
+    summary = `推理 token 中位数只有 ${reasonMedian}，贴在地板带（降档实测签名约 14，健康线约 60+）。这是疑似信号，不是实锤：${platform === "openai" ? "请用 CLI 版 watercheck.py 跑全量电池（糖果 ×8 + 难题 ×10）复核。" : "建议换官方端点或已知健康基线交叉复核后再下结论。"}`;
   } else {
     level = "suspect"; verdict = "密度偏低（证据不足）";
-    summary = `推理 token 中位数 ${reasonMedian}，介于地板带与健康线之间，小样本不足以定性。建议用 CLI 版 watercheck.py 全量电池复测。`;
+    summary = `推理 token 中位数 ${reasonMedian}，介于地板带与健康线之间，小样本不足以定性。${platform === "openai" ? "建议用 CLI 版 watercheck.py 全量电池复测。" : "建议加大样本或换基线交叉复测。"}`;
   }
   if (candyInMedian !== null && candyInMedian > 1000) {
     summary += `另注意：糖果题裸题约 192 token，本端点上报输入中位数 ${candyInMedian}，有提示词注入嫌疑，可用膨胀模块复核。`;
@@ -576,10 +860,10 @@ function thinkingPayload(model, prompt, maxTokens, mode) {
   return payload;
 }
 
-async function postMessages(http, base, apiKey, payload) {
+async function postMessages(http, base, apiKey, payload, native = false) {
   try {
     const r = await http.request(messagesUrl(base), {
-      headers: { "x-api-key": apiKey, Authorization: "Bearer " + apiKey, "anthropic-version": "2023-06-01" },
+      headers: anthHeaders(apiKey, native),
       body: payload, timeoutMs: 60000,
     });
     return { status: r.status, doc: r.json };
@@ -588,12 +872,12 @@ async function postMessages(http, base, apiKey, payload) {
   }
 }
 
-async function sampleThinking(http, base, apiKey, model) {
+async function sampleThinking(http, base, apiKey, model, native = false) {
   let mode = "enabled";
-  let { status, doc } = await postMessages(http, base, apiKey, thinkingPayload(model, SIGNATURE_PROMPT, 2048, mode));
+  let { status, doc } = await postMessages(http, base, apiKey, thinkingPayload(model, SIGNATURE_PROMPT, 2048, mode), native);
   if (status === 400 && doc && JSON.stringify(doc).includes("adaptive")) {
     mode = "adaptive";
-    ({ status, doc } = await postMessages(http, base, apiKey, thinkingPayload(model, SIGNATURE_PROMPT, 2048, mode)));
+    ({ status, doc } = await postMessages(http, base, apiKey, thinkingPayload(model, SIGNATURE_PROMPT, 2048, mode), native));
   }
   return { status, doc, mode };
 }
@@ -631,7 +915,7 @@ export function judgeTamper(statusByCase) {
   return "mixed";
 }
 
-export async function runSignature({ baseUrl, apiKey, model }) {
+export async function runSignature({ baseUrl, apiKey, model, platform = "openai" }) {
   const budget = { count: 0 };
   const http = makeHttp(budget);
   const na = (summary) => ({
@@ -640,11 +924,15 @@ export async function runSignature({ baseUrl, apiKey, model }) {
     metrics: {}, rows: [], requests: budget.count,
     note: "静态解析只是筛查：格式完美的假签在野外真实存在，满分不等于真签。决定性证据只有篡改回传。",
   });
+  if (platform === "gemini") {
+    return na("Gemini 原生协议没有 thinking 签名机制：generateContent 不回传可验签的签名信封，签名验真不适用。Gemini 线请看膨胀与密度两项。");
+  }
+  const native = platform === "anthropic";
 
   const samples = [];
   let firstDoc = null, mode = "enabled";
   for (let s = 0; s < SIGNATURE_SAMPLES; s++) {
-    const r = await sampleThinking(http, baseUrl, apiKey, model);
+    const r = await sampleThinking(http, baseUrl, apiKey, model, native);
     if (s === 0) {
       if (r.status === null) return na(`采样请求失败：${r.doc}`);
       if (!(r.status >= 200 && r.status < 300)) {
@@ -696,7 +984,7 @@ export async function runSignature({ baseUrl, apiKey, model }) {
       { role: "assistant", content: replayBlocks },
       { role: "user", content: "Reply with the single word: done" },
     ];
-    const r = await postMessages(http, baseUrl, apiKey, payload);
+    const r = await postMessages(http, baseUrl, apiKey, payload, native);
     statusByCase[caseName] = r.status;
   }
   const tamper = judgeTamper(statusByCase);
@@ -790,15 +1078,20 @@ export async function handleCheck(request, module) {
   if (!v.ok) return jsonResponse({ ok: false, error: v.error }, 400);
   const km = validateKeyAndModel(body?.api_key, body?.model);
   if (!km.ok) return jsonResponse({ ok: false, error: km.error }, 400);
+  const pv = validatePlatform(body?.platform);
+  if (!pv.ok) return jsonResponse({ ok: false, error: pv.error }, 400);
+  if (pv.platform === "gemini" && !validateGeminiModel(body?.model)) {
+    return jsonResponse({ ok: false, error: "Gemini 模型名只许字母、数字与 . _ -（会拼进请求路径）" }, 400);
+  }
   if (await resolvesToPrivate(v.host)) {
     return jsonResponse({ ok: false, error: "该域名解析到内网 / 保留地址，已拒绝" }, 400);
   }
 
   const t0 = Date.now();
   try {
-    const result = await run({ baseUrl: v.url, apiKey: body.api_key, model: body.model.trim() });
+    const result = await run({ baseUrl: v.url, apiKey: body.api_key, model: body.model.trim(), platform: pv.platform });
     return jsonResponse({
-      ok: true, module,
+      ok: true, module, platform: pv.platform,
       target: v.host, model: body.model.trim(),
       checked_at: new Date().toISOString(),
       ms: Date.now() - t0,

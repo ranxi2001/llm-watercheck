@@ -254,6 +254,10 @@ The three tools above also run as a web checker at
 **<https://watercheck.dev/check/>** — paste a relay's base URL and key,
 pick modules, get a verdict per module plus a shareable report link
 (the report is encoded in the URL; the server stores nothing).
+Three wire protocols are supported — OpenAI compatible, Anthropic
+native, and Gemini native — because the protocols genuinely differ
+(endpoints, auth headers, usage fields); the probes and the verdict
+discipline are the same on all three.
 
 - **Inflation** — the tokencheck fit, live: slope/intercept over
   known-count probes.

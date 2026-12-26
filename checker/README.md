@@ -20,7 +20,34 @@ node checker/run.mjs --module inflation \
     --base-url https://relay.example/v1 --key-file key.txt \
     --model gpt-6.3-astra
 # modules: inflation | density | signature
+# --platform openai (default) | anthropic | gemini
 ```
+
+## Platforms
+
+The same probes run over three wire protocols, selected with the
+`platform` field / `--platform` flag:
+
+| Platform | Endpoint | Auth | Input count | Reasoning count |
+|---|---|---|---|---|
+| `openai` | `POST /chat/completions` | `Authorization: Bearer` | `usage.prompt_tokens` | `usage.completion_tokens_details.reasoning_tokens` |
+| `anthropic` | `POST /v1/messages` | `x-api-key` + `anthropic-version` | `usage.input_tokens` | `usage.output_tokens_details.thinking_tokens` |
+| `gemini` | `POST /v1beta/models/{model}:generateContent` | `x-goog-api-key` | `usageMetadata.promptTokenCount` | `usageMetadata.thoughtsTokenCount` |
+
+Inflation ground truth differs by platform on purpose: the OpenAI
+path fits against cl100k_base counts; the Anthropic / Gemini paths
+first ask the platform's own count endpoint (`/v1/messages/count_tokens`
+/ `:countTokens`) and fit against those. When a relay does not
+implement the count endpoint, the checker falls back to shape-based
+judging — per-language ratio growth with text length and per-language
+fit intercepts, both tokenizer-independent — and a constant ratio
+offset is reported as *suspected* only, never a hard verdict, because
+a foreign tokenizer legitimately produces one. The signature module
+is Anthropic-only (OpenAI-compatible endpoints are tried through
+their `/v1/messages` passthrough); Gemini has no signature envelope
+and the module reports not-applicable there. Gemini model names are
+validated against a strict charset because they are interpolated
+into the request path.
 
 ## Verdict discipline
 
