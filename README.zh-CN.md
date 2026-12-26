@@ -178,6 +178,23 @@ python3 tokencheck.py --self-test   # 合成场景自检，不联网
 
 拟合这个思路来自一线，不是我们发明的：一位用户在自己的生产流量上把上报 token 对正文长度做回归，拟合出 `上报 ≈ 2.843 × 真实 + 67`——截距 67 是固定部分、斜率 2.843 是比例部分。这和上面受控探针的 ×2.42 不矛盾：斜率取决于正文构成。这个工具做的，是把他的方法固化成一组人人可跑的受控探针。
 
+## 在线版：watercheck.dev/check
+
+上面三个工具现在也有网页版：**<https://watercheck.dev/check/>**——填中转站地址和 key、勾选模块，逐项出判定，还能生成分享报告链接（报告编码在链接里，服务器零存储）。
+
+- **膨胀**：tokencheck 的拟合在线跑，斜率/截距直接出；
+- **密度**：缩小电池（糖果 ×4 + 难题 ×2），只是参考信号，只报健康/疑似，永不实锤；
+- **签名**：sigparse 信封解析 + 篡改回传。静态解析永不单独当证据，只有篡改回传能下决定性结论。
+
+key 只在单次请求的内存里使用——不落盘、不记日志、不回显。也不用信我们这一句话：本站服务端跑的代码就在本仓库 [`checker/`](checker/) 目录里（站点 Pages Functions 是它的逐字副本），你也可以自己跑同一份检测：
+
+```bash
+node checker/run.mjs --module inflation \
+    --base-url https://relay.example/v1 --key-file key.txt \
+    --model gpt-6.3-astra
+# 模块：inflation | density | signature
+```
+
 ## 适用范围与局限
 
 - 需要接口回传 `reasoning_tokens`。不回传的渠道测不了密度，只能退回看答对率与耗时，证据强度弱；

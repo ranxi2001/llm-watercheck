@@ -248,6 +248,34 @@ got `reported ≈ 2.843 x true + 67` — intercept 67 the fixed part, slope
 x2.42 above: the slope depends on what the text is made of. This tool
 turns their method into a controlled battery anyone can run.
 
+## Online checker: watercheck.dev/check
+
+The three tools above also run as a web checker at
+**<https://watercheck.dev/check/>** — paste a relay's base URL and key,
+pick modules, get a verdict per module plus a shareable report link
+(the report is encoded in the URL; the server stores nothing).
+
+- **Inflation** — the tokencheck fit, live: slope/intercept over
+  known-count probes.
+- **Density** — a mini battery (candy x4 + hard x2). Reference signal
+  only: it reports "healthy" / "suspected", never a hard verdict.
+- **Signature** — sigparse envelope parsing *plus* the tamper
+  round-trip. Static parsing alone is never treated as proof; only the
+  tamper test is decisive.
+
+The key is used in the memory of a single request — never stored,
+logged, or echoed. And you don't have to take our word for it: the
+exact code the site runs lives in [`checker/`](checker/) in this repo
+(the site's Pages Functions are verbatim copies), and you can run the
+identical checker yourself:
+
+```bash
+node checker/run.mjs --module inflation \
+    --base-url https://relay.example/v1 --key-file key.txt \
+    --model gpt-6.3-astra
+# modules: inflation | density | signature
+```
+
 ## Scope & limitations
 
 - Requires an OpenAI-compatible endpoint that reports `reasoning_tokens`.
